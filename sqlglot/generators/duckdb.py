@@ -2726,29 +2726,19 @@ class DuckDBGenerator(generator.Generator):
 
         return super().tonumber_sql(expression)
 
-    def _greatest_least_sql(self, expression: exp.Greatest | exp.Least) -> str:
-        """
-        Handle GREATEST/LEAST functions with dialect-aware NULL behavior.
+    def _greatest_least_duckdb_sql(self, expression: exp.Greatest | exp.Least) -> str:
+        # Nodes built without ignore_nulls (e.g. for LEVENSHTEIN) keep the
+        # NULL-propagating behavior DuckDB generation has always given them
+        if expression.args.get("ignore_nulls") is None:
+            expression = expression.copy()
+            expression.set("ignore_nulls", False)
+        return super()._greatest_least_sql(expression)
 
-        - If ignore_nulls=False (BigQuery-style): return NULL if any argument is NULL
-        - If ignore_nulls=True (DuckDB/PostgreSQL-style): ignore NULLs, return greatest/least non-NULL value
-        """
-        # Get all arguments
-        all_args = [expression.this, *expression.expressions]
-        fallback_sql = self.function_fallback_sql(expression)
+    def greatest_sql(self, expression: exp.Greatest) -> str:
+        return self._greatest_least_duckdb_sql(expression)
 
-        if expression.args.get("ignore_nulls"):
-            # DuckDB/PostgreSQL behavior: use native GREATEST/LEAST (ignores NULLs)
-            return self.sql(fallback_sql)
-
-        # return NULL if any argument is NULL
-        case_expr = exp.case().when(
-            exp.or_(*[arg.is_(exp.null()) for arg in all_args], copy=False),
-            exp.null(),
-            copy=False,
-        )
-        case_expr.set("default", fallback_sql)
-        return self.sql(case_expr)
+    def least_sql(self, expression: exp.Least) -> str:
+        return self._greatest_least_duckdb_sql(expression)
 
     def generator_sql(self, expression: exp.Generator) -> str:
         # Transpile Snowflake GENERATOR to DuckDB range()
@@ -2763,12 +2753,6 @@ class DuckDBGenerator(generator.Generator):
             return self.func("range", exp.Literal.number(0))
 
         return self.func("range", rowcount)
-
-    def greatest_sql(self, expression: exp.Greatest) -> str:
-        return self._greatest_least_sql(expression)
-
-    def least_sql(self, expression: exp.Least) -> str:
-        return self._greatest_least_sql(expression)
 
     def lambda_sql(self, expression: exp.Lambda, arrow_sep: str = "->", wrap: bool = True) -> str:
         if self.dialect.version >= (1, 3):

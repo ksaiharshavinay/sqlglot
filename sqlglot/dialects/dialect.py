@@ -973,8 +973,8 @@ class Dialect(metaclass=_Dialect):
     LEAST_GREATEST_IGNORES_NULLS = True
     """
     Whether LEAST/GREATEST functions ignore NULL values, e.g:
-    - BigQuery, Snowflake, MySQL, Presto/Trino: LEAST(1, NULL, 2) -> NULL
-    - Spark, Postgres, DuckDB, TSQL: LEAST(1, NULL, 2) -> 1
+    - BigQuery, Snowflake, MySQL, Presto/Trino, Oracle, Hive, Teradata, Drill: LEAST(1, NULL, 2) -> NULL
+    - Spark, Postgres, Redshift, DuckDB, TSQL: LEAST(1, NULL, 2) -> 1
     """
 
     PRIORITIZE_NON_LITERAL_TYPES = False

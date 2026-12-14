@@ -31,6 +31,7 @@ class SQLite(Dialect):
     # DATE() and DATETIME() return text in different formats.
     FOLD_MIXED_TEMPORAL_COMPARISONS = False
     INTERSECT_BINDS_TIGHTER_THAN_UNION_AND_EXCEPT = False
+    LEAST_GREATEST_IGNORES_NULLS = False
     NUMBERS_CAN_BE_UNDERSCORE_SEPARATED = True
     INT_LITERAL_TYPES = (
         (-(2**63) - 1, exp.DType.DOUBLE),

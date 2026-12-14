@@ -4840,6 +4840,52 @@ class Generator:
     def respectnulls_sql(self, expression: exp.RespectNulls) -> str:
         return self._embed_ignore_nulls(expression, "RESPECT NULLS")
 
+    def _greatest_least_sql(
+        self, expression: exp.Greatest | exp.Least, func_name: str | None = None
+    ) -> str:
+        # Dialects disagree on NULLs: some ignore them (e.g. Postgres), others
+        # return NULL if any argument is NULL (e.g. BigQuery). The parser
+        # records the source semantics in ignore_nulls, so rewrite the call
+        # when the target dialect's semantics differ. func_name overrides the
+        # generated function name, e.g. SQLite's MAX/MIN.
+        ignore_nulls = expression.args.get("ignore_nulls")
+        args = [expression.this, *expression.expressions]
+        name = func_name or self.function_name(expression)
+
+        if len(args) < 2:
+            # A single argument behaves the same under both semantics
+            return self.func(name, *args)
+
+        if ignore_nulls is None or ignore_nulls == self.dialect.LEAST_GREATEST_IGNORES_NULLS:
+            return self.func(name, *args)
+
+        if not ignore_nulls:
+            # Source returns NULL on any NULL, target ignores NULLs
+            native = expression.copy()
+            native.set("ignore_nulls", self.dialect.LEAST_GREATEST_IGNORES_NULLS)
+            case_expr = exp.case().when(
+                exp.or_(*[arg.is_(exp.null()) for arg in args], copy=False),
+                exp.null(),
+                copy=False,
+            )
+            case_expr.set("default", native)
+            return self.sql(case_expr)
+
+        # Source ignores NULLs, target returns NULL on any NULL. Each argument
+        # heads exactly one COALESCE in the rotation, so every non-NULL
+        # argument is compared and an all-NULL input still yields NULL.
+        coalesces = [
+            exp.Coalesce(this=rotated[0].copy(), expressions=[arg.copy() for arg in rotated[1:]])
+            for rotated in (args[i:] + args[:i] for i in range(len(args)))
+        ]
+        return self.func(name, *coalesces)
+
+    def greatest_sql(self, expression: exp.Greatest) -> str:
+        return self._greatest_least_sql(expression)
+
+    def least_sql(self, expression: exp.Least) -> str:
+        return self._greatest_least_sql(expression)
+
     def havingmax_sql(self, expression: exp.HavingMax) -> str:
         this_sql = self.sql(expression, "this")
         expression_sql = self.sql(expression, "expression")

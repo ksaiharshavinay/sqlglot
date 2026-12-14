@@ -3077,3 +3077,79 @@ CROSS JOIN JSON_ARRAY_ELEMENTS(CAST(JSON_EXTRACT_PATH(tbox, 'boxes') AS JSON)) A
             simplify(expression, dialect="postgres").sql("postgres"),
             "SELECT t.i + CAST('2024-01-30' AS DATE) + INTERVAL '1 DAY' FROM t AS t",
         )
+
+    def test_greatest_least_null_semantics(self):
+        # GREATEST/LEAST ignore NULLs in Postgres, Redshift, T-SQL, Spark and
+        # DuckDB, but return NULL if any argument is NULL in BigQuery, MySQL,
+        # Snowflake, Oracle, Hive, Teradata and Drill. Transpiling between the
+        # two groups must rewrite the call to preserve the source semantics.
+        self.validate_all(
+            "SELECT CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE GREATEST(a, b) END",
+            read={
+                "bigquery": "SELECT GREATEST(a, b)",
+                "mysql": "SELECT GREATEST(a, b)",
+                "snowflake": "SELECT GREATEST(a, b)",
+                "oracle": "SELECT GREATEST(a, b)",
+                "hive": "SELECT GREATEST(a, b)",
+                "teradata": "SELECT GREATEST(a, b)",
+                "drill": "SELECT GREATEST(a, b)",
+                "sqlite": "SELECT GREATEST(a, b)",
+            },
+        )
+        self.validate_all(
+            "SELECT CASE WHEN a IS NULL OR b IS NULL OR c IS NULL THEN NULL ELSE LEAST(a, b, c) END",
+            read={
+                "bigquery": "SELECT LEAST(a, b, c)",
+                "mysql": "SELECT LEAST(a, b, c)",
+                "snowflake": "SELECT LEAST(a, b, c)",
+            },
+        )
+        self.validate_all(
+            "SELECT GREATEST(a, b)",
+            read={
+                "postgres": "SELECT GREATEST(a, b)",
+                "snowflake": "SELECT GREATEST_IGNORE_NULLS(a, b)",
+            },
+            write={
+                "postgres": "SELECT GREATEST(a, b)",
+                "redshift": "SELECT GREATEST(a, b)",
+                "tsql": "SELECT GREATEST(a, b)",
+                "spark": "SELECT GREATEST(a, b)",
+                "databricks": "SELECT GREATEST(a, b)",
+                "duckdb": "SELECT GREATEST(a, b)",
+                "snowflake": "SELECT GREATEST_IGNORE_NULLS(a, b)",
+                "mysql": "SELECT GREATEST(COALESCE(a, b), COALESCE(b, a))",
+                "bigquery": "SELECT GREATEST(COALESCE(a, b), COALESCE(b, a))",
+                "oracle": "SELECT GREATEST(COALESCE(a, b), COALESCE(b, a))",
+                "hive": "SELECT GREATEST(COALESCE(a, b), COALESCE(b, a))",
+                "teradata": "SELECT GREATEST(COALESCE(a, b), COALESCE(b, a))",
+                "drill": "SELECT GREATEST(COALESCE(a, b), COALESCE(b, a))",
+            },
+        )
+        self.validate_all(
+            "SELECT LEAST(a, b, c)",
+            write={
+                "mysql": "SELECT LEAST(COALESCE(a, b, c), COALESCE(b, c, a), COALESCE(c, a, b))",
+                "bigquery": "SELECT LEAST(COALESCE(a, b, c), COALESCE(b, c, a), COALESCE(c, a, b))",
+            },
+        )
+        # Same-semantics transpiles stay native, and Hive to Spark crosses groups
+        self.assertEqual(
+            transpile("SELECT GREATEST(a, b)", read="bigquery", write="mysql")[0],
+            "SELECT GREATEST(a, b)",
+        )
+        self.assertEqual(
+            transpile("SELECT GREATEST(a, b)", read="hive", write="spark")[0],
+            "SELECT CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE GREATEST(a, b) END",
+        )
+        # The base dialect ignores NULLs, so writing it to MySQL rewrites too
+        self.assertEqual(
+            transpile("SELECT GREATEST(a, b)", write="mysql")[0],
+            "SELECT GREATEST(COALESCE(a, b), COALESCE(b, a))",
+        )
+        # A single argument behaves the same under both semantics
+        self.validate_all(
+            "SELECT GREATEST(a)",
+            read={"bigquery": "SELECT GREATEST(a)"},
+            write={"mysql": "SELECT GREATEST(a)"},
+        )

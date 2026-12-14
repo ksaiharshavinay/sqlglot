@@ -27,6 +27,8 @@ class Spark2(Hive):
         exp.Qualify: AliasPrecedence.ALIAS,
     }
     INTERSECT_BINDS_TIGHTER_THAN_UNION_AND_EXCEPT = True
+    # Spark skips NULLs in GREATEST/LEAST, unlike Hive
+    LEAST_GREATEST_IGNORES_NULLS = True
 
     EXPRESSION_METADATA = EXPRESSION_METADATA.copy()
 

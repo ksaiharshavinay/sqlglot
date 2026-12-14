@@ -31,6 +31,7 @@ class Drill(Dialect):
     TYPED_DIVISION = True
     CONCAT_COALESCE = True
     CONCAT_WS_COALESCE = True
+    LEAST_GREATEST_IGNORES_NULLS = False
 
     TIME_MAPPING = {
         "y": "%Y",
