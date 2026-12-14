@@ -1210,6 +1210,30 @@ class TestExecutor(unittest.TestCase):
         with self.assertRaises(ExecuteError):
             execute("SELECT a || n FROM t", tables=tables, dialect="trino")
 
+    def test_parameterized_cast_types(self):
+        tables = {
+            "t": [
+                {"a": "2026-07-31 12:00:00", "b": "12:05:01"},
+                {"a": "2026-07-30 23:59:59", "b": "12:05:01"},
+            ]
+        }
+
+        rows = execute(
+            "SELECT a FROM t WHERE a >= timestamp '2026-07-31 00:00:00'",
+            dialect="trino",
+            tables=tables,
+        ).rows
+        self.assertEqual(rows, [("2026-07-31 12:00:00",)])
+
+        for expression, expected in (
+            ("CAST(a AS TIMESTAMP(0))", datetime.datetime(2026, 7, 31, 12)),
+            ("CAST(b AS TIME(0))", time(12, 5, 1)),
+            ("CAST(a AS VARCHAR(10))", "2026-07-31 12:00:00"),
+        ):
+            with self.subTest(expression):
+                rows = execute(f"SELECT {expression} AS x FROM t LIMIT 1", tables=tables).rows
+                self.assertEqual(rows, [(expected,)])
+
     def test_ilike_semantics(self):
         tables = {"t": [{"s": "Bump Version"}, {"s": "B.mp Version"}, {"s": "Add feature"}]}
 
