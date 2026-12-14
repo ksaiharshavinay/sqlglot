@@ -39,6 +39,7 @@ def qualify_columns(
     allow_partial_qualification: bool = False,
     dialect: DialectType = None,
     max_nodes: int = -1,
+    validate_qualify_columns: bool = True,
 ) -> E:
     """
     Rewrite sqlglot AST to have fully qualified columns.
@@ -58,6 +59,8 @@ def qualify_columns(
             for most of the optimizer's rules to work; do not set to False unless you
             know what you're doing!
         allow_partial_qualification: Whether to allow partial qualification.
+        validate_qualify_columns: Whether to raise on columns that can't be resolved
+            due to missing source schemas. If False, such columns are left as-is.
 
     Returns:
         The qualified expression.
@@ -66,7 +69,8 @@ def qualify_columns(
         - A source may carry a chain of (UN)PIVOT operators; each one is resolved against
           the output of the one before it, and the last one's alias names the result
         - Alias expansion requires known source columns when an input column could shadow
-          the alias. An unresolved collision raises an OptimizeError.
+          the alias. An unresolved collision raises an OptimizeError, unless
+          validate_qualify_columns is False, in which case the reference is left unexpanded.
     """
     schema = ensure_schema(schema, dialect=dialect)
     annotator = TypeAnnotator(schema)
@@ -78,6 +82,11 @@ def qualify_columns(
 
     # Qualified scopes that still lack types, in traversal order (sources precede dependents)
     unannotated_scopes: list[Scope] = []
+
+    # Columns left unresolved due to missing source schemas (validate off), by id.
+    # Outer scopes must not claim these as correlated references. Kept local to
+    # this call so re-qualifying the same tree with a schema still resolves them
+    unresolved_columns: set[int] = set()
 
     for scope in traverse_scope(expression):
         if dialect.PREFER_CTE_ALIAS_COLUMN:
@@ -95,7 +104,7 @@ def qualify_columns(
         _pop_table_column_aliases(scope.ctes)
         _pop_table_column_aliases(scope.derived_tables)
 
-        using_column_tables, using_columns = _expand_using(scope, resolver)
+        using_column_tables, using_columns = _expand_using(scope, resolver, unresolved_columns)
 
         if prepare_projection_aliases:
             if convert_dots_early:
@@ -109,6 +118,8 @@ def qualify_columns(
                 resolver,
                 dialect,
                 expand_only_groupby=dialect.EXPAND_ONLY_GROUP_ALIAS_REF,
+                validate_qualify_columns=validate_qualify_columns,
+                unresolved_columns=unresolved_columns,
                 max_nodes=max_nodes,
             )
 
@@ -119,6 +130,8 @@ def qualify_columns(
             scope,
             resolver,
             allow_partial_qualification=allow_partial_qualification,
+            validate_qualify_columns=validate_qualify_columns,
+            unresolved_columns=unresolved_columns,
         )
 
         # Refresh classification caches: a column just qualified in place may have been cached as external
@@ -137,16 +150,23 @@ def qualify_columns(
 
         # HAVING precedence can depend on positional GROUP BY targets within a star.
         if expand_alias_refs:
-            _expand_alias_refs(scope, resolver, dialect, max_nodes=max_nodes)
+            _expand_alias_refs(
+                scope,
+                resolver,
+                dialect,
+                validate_qualify_columns=validate_qualify_columns,
+                unresolved_columns=unresolved_columns,
+                max_nodes=max_nodes,
+            )
 
         if is_select:
             qualify_outputs(scope, dialect=dialect)
 
-        _expand_group_by(scope, dialect)
+        _expand_group_by(scope, dialect, unresolved_columns)
 
         # DISTINCT ON and ORDER BY follow the same rules (tested in DuckDB, Postgres, ClickHouse)
         # https://www.postgresql.org/docs/current/sql-select.html#SQL-DISTINCT
-        _expand_order_by_and_distinct_on(scope, resolver, using_column_tables)
+        _expand_order_by_and_distinct_on(scope, resolver, using_column_tables, unresolved_columns)
 
         if dialect.ANNOTATE_ALL_SCOPES:
             annotator.annotate_scope(scope)
@@ -233,7 +253,9 @@ def _pop_table_column_aliases(derived_tables: Iterable[exp.Expr]) -> None:
             table_alias.set("columns", None)
 
 
-def _expand_using(scope: Scope, resolver: Resolver) -> tuple[dict[str, t.Any], list[str]]:
+def _expand_using(
+    scope: Scope, resolver: Resolver, unresolved_columns: set[int]
+) -> tuple[dict[str, t.Any], list[str]]:
     columns = {}
 
     def _update_source_columns(source_name: str) -> None:
@@ -358,7 +380,11 @@ def _expand_using(scope: Scope, resolver: Resolver) -> tuple[dict[str, t.Any], l
 
     if column_tables:
         for column in scope.columns:
-            if not column.table and column.name in column_tables:
+            if (
+                not column.table
+                and column.name in column_tables
+                and id(column) not in unresolved_columns
+            ):
                 tables = column_tables[column.name]
                 coalesce_args = [exp.column(column.name, table=table) for table in tables]
                 replacement: exp.Expr = exp.func("coalesce", *coalesce_args)
@@ -452,6 +478,8 @@ def _expand_alias_refs(
     resolver: Resolver,
     dialect: Dialect,
     expand_only_groupby: bool = False,
+    validate_qualify_columns: bool = True,
+    unresolved_columns: set[int] | None = None,
     max_nodes: int = -1,
 ) -> None:
     """
@@ -538,9 +566,16 @@ def _expand_alias_refs(
                 # For queries like SELECT x + 1 AS y FROM read_parquet('f') WHERE y > 1, we can't
                 # determine whether y in y > 1 refers to the alias or a source column, so we bail
                 if resolver.has_unknown_sources:
-                    raise OptimizeError(
-                        f"Cannot resolve '{column.name}' due to missing source schemas"
-                    )
+                    if validate_qualify_columns:
+                        raise OptimizeError(
+                            f"Cannot resolve '{column.name}' due to missing source schemas"
+                        )
+                    # Best-effort: leave the reference unexpanded rather than
+                    # guessing whether it means the alias or a source column.
+                    # Record it so an outer scope doesn't claim it as correlated
+                    if unresolved_columns is not None:
+                        unresolved_columns.add(id(column))
+                    continue
 
                 if (isinstance(alias_expr, exp.Literal) or alias_expr.is_number) and (
                     literal_index or resolve_table
@@ -655,18 +690,24 @@ def _expand_alias_refs(
         scope.clear_cache()
 
 
-def _expand_group_by(scope: Scope, dialect: Dialect) -> None:
+def _expand_group_by(scope: Scope, dialect: Dialect, unresolved_columns: set[int]) -> None:
     expression = scope.expression
     group = expression.args.get("group")
     if not group:
         return
 
-    group.set("expressions", _expand_positional_references(scope, group.expressions, dialect))
+    group.set(
+        "expressions",
+        _expand_positional_references(scope, group.expressions, dialect, unresolved_columns),
+    )
     expression.set("group", group)
 
 
 def _expand_order_by_and_distinct_on(
-    scope: Scope, resolver: Resolver, using_column_tables: dict[str, dict[str, t.Any]]
+    scope: Scope,
+    resolver: Resolver,
+    using_column_tables: dict[str, dict[str, t.Any]],
+    unresolved_columns: set[int],
 ) -> None:
     expression = scope.expression
 
@@ -695,7 +736,11 @@ def _expand_order_by_and_distinct_on(
         for original, expanded in zip(
             modifier_expressions,
             _expand_positional_references(
-                scope, modifier_expressions, resolver.dialect, alias_names=alias_names
+                scope,
+                modifier_expressions,
+                resolver.dialect,
+                unresolved_columns,
+                alias_names=alias_names,
             ),
         ):
             precedence = resolver.dialect.column_alias_precedence(clause, original)
@@ -758,6 +803,7 @@ def _expand_positional_references(
     scope: Scope,
     expressions: Iterable[exp.Expr],
     dialect: Dialect,
+    unresolved_columns: set[int],
     alias_names: set[str] | None = None,
 ) -> list[exp.Expr]:
     new_nodes: list[exp.Expr] = []
@@ -773,9 +819,15 @@ def _expand_positional_references(
             select = _select_by_pos(expression, node)
 
             if alias_names is not None:
-                new_nodes.append(
-                    exp.column(select.args["alias"].copy()) if select.alias in alias_names else node
-                )
+                if select.alias in alias_names:
+                    column = exp.column(select.args["alias"].copy())
+                    # A positional copy of an unresolved projection stays unresolved,
+                    # so an outer scope doesn't claim it as a correlated reference
+                    if any(id(c) in unresolved_columns for c in select.this.find_all(exp.Column)):
+                        unresolved_columns.add(id(column))
+                    new_nodes.append(column)
+                else:
+                    new_nodes.append(node)
             else:
                 # TODO (mypyc): use a separate variable to avoid reusing `select` (Alias) with a different type
                 select_expr: exp.Expr = select.this
@@ -805,7 +857,10 @@ def _expand_positional_references(
                 ):
                     new_nodes.append(node)
                 else:
-                    new_nodes.append(select_expr.copy())
+                    copied = select_expr.copy()
+                    if any(id(c) in unresolved_columns for c in select_expr.find_all(exp.Column)):
+                        unresolved_columns.update(id(c) for c in copied.find_all(exp.Column))
+                    new_nodes.append(copied)
         else:
             new_nodes.append(node)
 
@@ -1154,10 +1209,17 @@ def _qualify_columns(
     scope: Scope,
     resolver: Resolver,
     allow_partial_qualification: bool,
+    validate_qualify_columns: bool = True,
+    unresolved_columns: set[int] | None = None,
 ) -> None:
     """Disambiguate columns, ensuring each column specifies a source"""
     table_pseudocolumns = resolver.dialect.TABLE_PSEUDOCOLUMNS
     for column in scope.columns:
+        if unresolved_columns is not None and id(column) in unresolved_columns:
+            # Left unresolved in a descendant scope due to missing source
+            # schemas; don't bind it to an outer source as a correlated column
+            continue
+
         column_table = column.table
         column_name = column.name
 
@@ -1239,7 +1301,12 @@ def _qualify_columns(
                         _replace_table_pseudocolumn(scope, column)
                         break
             elif scope.can_be_correlated and resolver.has_unknown_sources:
-                raise OptimizeError(f"Cannot resolve '{column_name}' due to missing source schemas")
+                if validate_qualify_columns:
+                    raise OptimizeError(
+                        f"Cannot resolve '{column_name}' due to missing source schemas"
+                    )
+                if unresolved_columns is not None:
+                    unresolved_columns.add(id(column))
             elif (
                 resolver.dialect.TABLES_REFERENCEABLE_AS_COLUMNS
                 and len(column.parts) == 1

@@ -1211,6 +1211,122 @@ class TestOptimizer(unittest.TestCase):
                     )
                     self.assertEqual(conn.execute(qualified.sql("duckdb")).fetchall(), expected)
 
+    def test_qualify_validate_false_missing_source_schemas(self):
+        # Without source schemas these references are ambiguous, so validation
+        # raises, but validate_qualify_columns=False leaves them untouched
+        for sql, dialect, expected in (
+            (
+                "SELECT DATE_TRUNC('MONTH', d) AS month, COUNT(*) AS n FROM t GROUP BY month",
+                "snowflake",
+                "SELECT DATE_TRUNC('MONTH', D) AS MONTH, COUNT(*) AS N FROM T AS T GROUP BY MONTH",
+            ),
+            (
+                "SELECT a.x FROM a WHERE a.y IN (SELECT z FROM b)",
+                "snowflake",
+                "SELECT A.X AS X FROM A AS A WHERE A.Y IN (SELECT Z AS Z FROM B AS B)",
+            ),
+            (
+                "SELECT r.range + 1 AS x FROM range(3) AS r WHERE x > 1",
+                "duckdb",
+                "SELECT r.range + 1 AS x FROM RANGE(0, 3) AS r WHERE x > 1",
+            ),
+            (
+                (
+                    "SELECT p.range FROM range(10) AS p WHERE EXISTS "
+                    "(SELECT q.range FROM range(1) AS q WHERE range > 5)"
+                ),
+                "duckdb",
+                (
+                    "SELECT p.range AS range FROM RANGE(0, 10) AS p WHERE EXISTS"
+                    "(SELECT q.range AS range FROM RANGE(0, 1) AS q WHERE range > 5)"
+                ),
+            ),
+        ):
+            with self.subTest(sql=sql):
+                with self.assertRaisesRegex(OptimizeError, "due to missing source schemas"):
+                    qualify(parse_one(sql, read=dialect), dialect=dialect, identify=False)
+
+                qualified = qualify(
+                    parse_one(sql, read=dialect),
+                    dialect=dialect,
+                    validate_qualify_columns=False,
+                    identify=False,
+                )
+                self.assertEqual(qualified.sql(dialect=dialect), expected)
+
+        # With a partial schema, an unresolved subquery column must not be
+        # bound to a same-named outer column as if it were correlated
+        for sql, schema, expected in (
+            (
+                "SELECT a.x FROM a WHERE a.y IN (SELECT z FROM b)",
+                {"a": {"x": "INT", "y": "INT", "z": "INT"}},
+                "SELECT A.X AS X FROM A AS A WHERE A.Y IN (SELECT Z AS Z FROM B AS B)",
+            ),
+            (
+                "SELECT a.x FROM a WHERE a.y IN (SELECT z FROM b GROUP BY 1)",
+                {"a": {"x": "INT", "y": "INT", "z": "INT"}},
+                "SELECT A.X AS X FROM A AS A WHERE A.Y IN (SELECT Z AS Z FROM B AS B GROUP BY Z)",
+            ),
+            (
+                "SELECT a.x FROM a WHERE EXISTS (SELECT b.k + 1 AS y FROM b WHERE y > 1)",
+                {"a": {"x": "INT", "y": "INT"}},
+                (
+                    "SELECT A.X AS X FROM A AS A WHERE EXISTS"
+                    "(SELECT B.K + 1 AS Y FROM B AS B WHERE Y > 1)"
+                ),
+            ),
+        ):
+            with self.subTest(sql=sql):
+                qualified = qualify(
+                    parse_one(sql, read="snowflake"),
+                    dialect="snowflake",
+                    schema=schema,
+                    validate_qualify_columns=False,
+                    identify=False,
+                )
+                self.assertEqual(qualified.sql(dialect="snowflake"), expected)
+
+        # An outer USING join must not claim the unresolved subquery column either
+        qualified = qualify(
+            parse_one(
+                "SELECT a.x FROM a JOIN c USING (z) WHERE a.y IN (SELECT z FROM b)",
+                read="snowflake",
+            ),
+            dialect="snowflake",
+            schema={"a": {"x": "INT", "y": "INT", "z": "INT"}, "c": {"z": "INT"}},
+            validate_qualify_columns=False,
+            identify=False,
+        )
+        self.assertEqual(
+            qualified.sql(dialect="snowflake"),
+            "SELECT A.X AS X FROM A AS A JOIN C AS C ON A.Z = C.Z "
+            "WHERE A.Y IN (SELECT Z AS Z FROM B AS B)",
+        )
+
+        # Re-qualifying the same tree once a schema is available resolves it
+        qualified = qualify(
+            qualified.copy(),
+            dialect="snowflake",
+            schema={
+                "a": {"x": "INT", "y": "INT", "z": "INT"},
+                "b": {"z": "INT"},
+                "c": {"z": "INT"},
+            },
+            identify=False,
+        )
+        self.assertIn("SELECT B.Z AS Z FROM B AS B", qualified.sql(dialect="snowflake"))
+
+        # Early alias expansion dialects behave the same
+        qualified = qualify(
+            parse_one("SELECT x + 1 AS y FROM t GROUP BY y", read="bigquery"),
+            dialect="bigquery",
+            validate_qualify_columns=False,
+            identify=False,
+        )
+        self.assertEqual(
+            qualified.sql(dialect="bigquery"), "SELECT x + 1 AS y FROM t AS t GROUP BY y"
+        )
+
     def test_starrocks_pivot_columns(self):
         for aggregation, expected in (
             ("SUM(price) AS total", ["'prop'", "'rudder'"]),

@@ -59,7 +59,8 @@ def qualify(
         isolate_tables: Whether to isolate table selects.
         qualify_columns: Whether to qualify columns.
         allow_partial_qualification: Whether to allow partial qualification.
-        validate_qualify_columns: Whether to validate columns.
+        validate_qualify_columns: Whether to validate columns. If False, columns that
+            can't be resolved due to missing source schemas are left as-is instead of raising.
         quote_identifiers: Whether to run the quote_identifiers step.
             This step is necessary to ensure correctness for case sensitive queries.
             But this flag is provided in case this step is performed at a later time.
@@ -101,6 +102,7 @@ def qualify(
             expand_alias_refs=expand_alias_refs,
             expand_stars=expand_stars,
             allow_partial_qualification=allow_partial_qualification,
+            validate_qualify_columns=validate_qualify_columns,
             max_nodes=max_nodes,
         )
 
